@@ -87,6 +87,7 @@ export const writeCoverLetter: Task<CoverLetterInput, Unit[]> = async (provider,
     schema: answerSchema,
     schemaName: "cover_letter",
     creativity: options.creativity,
+    maxTokens: 16384,
     signal: options.signal,
   });
 

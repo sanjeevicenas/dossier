@@ -135,6 +135,13 @@ describe("OpenAICompatibleProvider", () => {
     expect(requests[0].body).toMatchObject({ temperature: 0.2, max_tokens: 4096, response_format: { type: "json_schema" } });
   });
 
+  it("uses low reasoning effort and high token limit for Gemini to avoid cutoffs", async () => {
+    const requests = stubFetch(() => openaiChat('{"name":"Jane","years":9}'));
+    const provider = new OpenAICompatibleProvider("OPENAI", "https://generativelanguage.googleapis.com/v1beta/openai/", "sk", "gemini-3-flash-preview", 60_000);
+    expect(await provider.complete({ ...ask, schema: Person, creativity: "BALANCED" })).toEqual({ name: "Jane", years: 9 });
+    expect(requests[0].body).toMatchObject({ reasoning_effort: "low", max_tokens: 32768 });
+  });
+
   it("maps HTTP failures to plain words, never the provider's message", async () => {
     const cases: [number, string][] = [
       [401, "auth"],

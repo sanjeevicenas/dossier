@@ -42,6 +42,17 @@ export function isDeepSeek(baseURL: string): boolean {
   return host === "deepseek.com" || host.endsWith(".deepseek.com");
 }
 
+/**
+ * Gemini's OpenAI-compatible API or Gemini models:
+ * its thinking models consume tokens against max_tokens, so longer answers
+ * need a higher token ceiling and low reasoning effort to prevent being cut off.
+ */
+export function isGemini(baseURL: string, model?: string): boolean {
+  const host = URL.canParse(baseURL) ? new URL(baseURL).hostname : "";
+  const isHost = host === "generativelanguage.googleapis.com" || host.endsWith(".googleapis.com");
+  return isHost || (model ? /gemini/i.test(model) : false);
+}
+
 /** Any server that speaks the OpenAI chat completions API, including llama.cpp's server. */
 export class OpenAICompatibleProvider extends BaseProvider {
   protected readonly client: OpenAI;
@@ -100,11 +111,16 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
   /** The `reasoning_effort` to send for `call`, if any; none by default, as servers differ in what they take. */
   protected reasoningEffort(call: ChatCall): ReasoningEffort | undefined {
-    return call.effort === "low" ? "none" : undefined;
+    if (call.effort === "low") return "none";
+    if (isGemini(this.baseURL, call.model)) {
+      return (call.effort as ReasoningEffort) ?? "low";
+    }
+    return undefined;
   }
 
   private async send(call: ChatCall, { noTemperature, maxCompletionTokens, noEffort, json }: Quirks): Promise<ChatAnswer> {
     const effort = noEffort ? undefined : this.reasoningEffort(call);
+    const maxTokens = isGemini(this.baseURL, call.model) ? Math.max(call.maxTokens, 32768) : call.maxTokens;
     // Without schema support, the schema goes into the instructions instead.
     const system = call.json && json !== "schema" ? withJsonSchema(call.system, call.json.schema) : call.system;
     const responseFormat = !call.json
@@ -119,7 +135,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
         model: call.model,
         messages: [{ role: "system", content: system }, ...call.messages],
         ...(noTemperature || call.temperature === undefined ? {} : { temperature: call.temperature }),
-        ...(maxCompletionTokens ? { max_completion_tokens: call.maxTokens } : { max_tokens: call.maxTokens }),
+        ...(maxCompletionTokens ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
         ...(effort ? { reasoning_effort: effort } : {}),
         ...(this.noThinking ? { thinking: { type: "disabled" } } : {}),
         ...responseFormat,
