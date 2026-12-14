@@ -1,6 +1,6 @@
 import "server-only";
 
-import { chromium, type Browser } from "playwright-core";
+import type { Browser } from "playwright-core";
 
 import { env } from "@/lib/env";
 
@@ -41,11 +41,13 @@ function appOrigin(): string {
 
 function browser(): Promise<Browser> {
   if (!pool.browser) {
-    const launching = chromium
-      .launch({
-        // Docker gives /dev/shm only 64 MB.
-        args: ["--disable-dev-shm-usage"],
-      })
+    const launching = import("playwright-core")
+      .then(({ chromium }) =>
+        chromium.launch({
+          // Docker gives /dev/shm only 64 MB.
+          args: ["--disable-dev-shm-usage"],
+        }),
+      )
       .then((launched) => {
         // A crashed or closed browser is replaced on the next render.
         launched.on("disconnected", () => {

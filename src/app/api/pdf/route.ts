@@ -33,7 +33,9 @@ export const GET = route(async (request) => {
   } catch {
     const doc = request.nextUrl.searchParams.get("doc");
     const id = request.nextUrl.searchParams.get("application");
-    const printUrl = doc === "base" ? "/print/base?autoPrint=1" : `/print/${doc}/${id}?autoPrint=1`;
+    const profile = request.nextUrl.searchParams.get("profile");
+    const basePath = printBasePath(0, profile ?? undefined);
+    const printUrl = doc === "base" ? `${basePath}${basePath.includes("?") ? "&" : "?"}autoPrint=1` : `/print/${doc}/${id}?autoPrint=1`;
     return NextResponse.redirect(new URL(printUrl, request.url));
   }
 });
@@ -51,7 +53,9 @@ export const POST = route(async (request) => {
   } catch {
     const doc = request.nextUrl.searchParams.get("doc");
     const id = request.nextUrl.searchParams.get("application");
-    const printUrl = doc === "base" ? "/print/base?autoPrint=1" : `/print/${doc}/${id}?autoPrint=1`;
+    const profile = request.nextUrl.searchParams.get("profile");
+    const basePath = printBasePath(0, profile ?? undefined);
+    const printUrl = doc === "base" ? `${basePath}${basePath.includes("?") ? "&" : "?"}autoPrint=1` : `/print/${doc}/${id}?autoPrint=1`;
     return NextResponse.json({ url: printUrl });
   }
 });
