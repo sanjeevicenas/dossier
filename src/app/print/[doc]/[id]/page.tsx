@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 
+import { PrintToolbar } from "@/components/documents/print-toolbar";
 import { TailoredLetter, TailoredResume } from "@/components/documents/tailored-documents";
 import { loadDocuments } from "@/lib/application-documents";
 import { verifyPrintAccess } from "@/lib/pdf/print-access";
@@ -20,10 +21,15 @@ export default async function PrintTailoredDocumentPage({ params }: PageProps<"/
   const document = doc === "resume" ? resume : letter;
   if (!document) notFound();
 
+  const titlePrefix = profile.basics.name ? `${profile.basics.name} - ` : "";
+  const docTitle = `${titlePrefix}${application.company} ${doc === "resume" ? "Resume" : "Cover Letter"}`;
+
   return (
     <>
+      <PrintToolbar documentTitle={docTitle} paper={settings.paper} />
       <style>{printCss(document.theme, settings.paper)}</style>
-      {doc === "resume" ? (
+      <div id="dossier-document">
+        {doc === "resume" ? (
         <TailoredResume
           resume={document}
           profile={profile}
@@ -46,6 +52,7 @@ export default async function PrintTailoredDocumentPage({ params }: PageProps<"/
           language={application.language}
         />
       )}
+      </div>
     </>
   );
 }

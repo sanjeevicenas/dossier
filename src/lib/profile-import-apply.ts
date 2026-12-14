@@ -103,28 +103,38 @@ export async function applyImportedProfile(db: PrismaClient, profile: ImportedPr
         else await tx.reference.create({ data: { ...fields, sort: referenceSort++ } });
       }
     },
-    { timeout: 30_000, maxWait: 10_000 },
+    { timeout: 120_000, maxWait: 30_000 },
   );
 }
 
 /** Finds or creates each skill (names ignore case); answers with the ids by lower-case name. */
 async function applySkills(tx: Tx, profile: ImportedProfile): Promise<Map<string, string>> {
   const ids = new Map<string, string>();
+  const skillNames = [...new Set(profile.skills.map((s) => s.name))];
+  const existingSkills = await tx.skill.findMany({ where: { name: { in: skillNames } } });
+  for (const skill of existingSkills) {
+    ids.set(skill.name.toLowerCase(), skill.id);
+  }
   let sort = ((await tx.skill.aggregate({ _max: { sort: true } }))._max.sort ?? -1) + 1;
-  for (const { name } of profile.skills) {
-    const skill = (await tx.skill.findUnique({ where: { name } })) ?? (await tx.skill.create({ data: { name, sort: sort++ } }));
-    ids.set(name.toLowerCase(), skill.id);
+  for (const name of skillNames) {
+    if (!ids.has(name.toLowerCase())) {
+      const created = await tx.skill.create({ data: { name, sort: sort++ } });
+      ids.set(name.toLowerCase(), created.id);
+    }
   }
   return ids;
 }
 
 /** Adds languages; the file's level wins, unless it didn't give one. */
 async function applyLanguages(tx: Tx, profile: ImportedProfile): Promise<void> {
+  const langNames = profile.languages.map((l) => l.name);
+  const existing = await tx.language.findMany({ where: { name: { in: langNames } } });
+  const byName = new Map(existing.map((l) => [l.name, l]));
   let sort = ((await tx.language.aggregate({ _max: { sort: true } }))._max.sort ?? -1) + 1;
   for (const { name, level, levelGiven } of profile.languages) {
-    const existing = await tx.language.findUnique({ where: { name } });
-    if (!existing) await tx.language.create({ data: { name, level, sort: sort++ } });
-    else if (levelGiven) await tx.language.update({ where: { id: existing.id }, data: { level } });
+    const found = byName.get(name);
+    if (!found) await tx.language.create({ data: { name, level, sort: sort++ } });
+    else if (levelGiven) await tx.language.update({ where: { id: found.id }, data: { level } });
   }
 }
 

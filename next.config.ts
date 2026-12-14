@@ -6,7 +6,7 @@ const nextConfig: NextConfig = {
   },
   // The production image runs .next/standalone: the server and only the files
   // it needs (E12-1).
-  output: "standalone",
+  // output: "standalone",
   // playwright-core reads some of its own files by computed paths, which the
   // tracing can't follow (browsers.json for one), so all of it goes along.
   outputFileTracingIncludes: { "/**": ["./node_modules/playwright-core/**/*"] },

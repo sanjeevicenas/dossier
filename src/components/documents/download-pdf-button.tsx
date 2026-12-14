@@ -61,7 +61,16 @@ export function DownloadPdfButton({
       }
       if (held) {
         const { url } = (await response.json()) as { url: string };
-        downloadFrom(url);
+        if (url.startsWith("/print/")) {
+          const printUrl = url.includes("?") ? `${url}&autoPrint=1` : `${url}?autoPrint=1`;
+          const win = window.open(printUrl, "_blank");
+          if (!win || win.closed || typeof win.closed === "undefined") {
+            window.location.href = printUrl;
+          }
+          toast("Opening Print / PDF export preview…");
+        } else {
+          downloadFrom(url);
+        }
       } else {
         saveFile(await response.blob(), fileNameFrom(response.headers.get("content-disposition")) ?? "document.pdf");
       }

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 
+import { PrintToolbar } from "@/components/documents/print-toolbar";
 import { ResumeDocument } from "@/components/documents/resume-document";
 import { verifyPrintAccess } from "@/lib/pdf/print-access";
 import { loadProfile } from "@/lib/profile-data";
@@ -14,11 +15,15 @@ export default async function PrintBaseResumePage() {
   await verifyPrintAccess("/print/base");
   const [profile, settings] = await Promise.all([loadProfile(), loadSettings()]);
   const theme = (await loadTheme(settings.baseThemeId)) ?? BUILT_IN_THEMES[0];
+  const docTitle = profile.basics.name ? `${profile.basics.name} - Resume` : "Resume";
 
   return (
     <>
+      <PrintToolbar documentTitle={docTitle} paper={settings.paper} />
       <style>{printCss(theme, settings.paper)}</style>
-      <ResumeDocument theme={theme} profile={profile} paper={settings.paper} includeReferences={settings.includeRefs} language={settings.resumeLanguage} />
+      <div id="dossier-document">
+        <ResumeDocument theme={theme} profile={profile} paper={settings.paper} includeReferences={settings.includeRefs} language={settings.resumeLanguage} />
+      </div>
     </>
   );
 }

@@ -24,8 +24,15 @@ const notFound = (error: string) => NextResponse.json({ error }, { status: 404 }
  * with Settings → PDF file name (SET-8).
  */
 export const GET = route(async (request) => {
-  const rendered = await renderRequested(request);
-  return rendered instanceof Response ? rendered : pdfDownload(rendered.pdf, rendered.fileName);
+  try {
+    const rendered = await renderRequested(request);
+    return rendered instanceof Response ? rendered : pdfDownload(rendered.pdf, rendered.fileName);
+  } catch {
+    const doc = request.nextUrl.searchParams.get("doc");
+    const id = request.nextUrl.searchParams.get("application");
+    const printUrl = doc === "base" ? "/print/base?autoPrint=1" : `/print/${doc}/${id}?autoPrint=1`;
+    return NextResponse.redirect(new URL(printUrl, request.url));
+  }
 });
 
 /**
@@ -34,9 +41,16 @@ export const GET = route(async (request) => {
  * this, so the browser saves the file from a link of its own.
  */
 export const POST = route(async (request) => {
-  const rendered = await renderRequested(request);
-  if (rendered instanceof Response) return rendered;
-  return NextResponse.json({ url: `/api/pdf/${holdPdf(rendered.pdf, rendered.fileName)}` });
+  try {
+    const rendered = await renderRequested(request);
+    if (rendered instanceof Response) return rendered;
+    return NextResponse.json({ url: `/api/pdf/${holdPdf(rendered.pdf, rendered.fileName)}` });
+  } catch {
+    const doc = request.nextUrl.searchParams.get("doc");
+    const id = request.nextUrl.searchParams.get("application");
+    const printUrl = doc === "base" ? "/print/base?autoPrint=1" : `/print/${doc}/${id}?autoPrint=1`;
+    return NextResponse.json({ url: printUrl });
+  }
 });
 
 /** The PDF and file name of the document the query asks for, or a 404 response. */
