@@ -7,6 +7,7 @@ import { jwtVerify, SignJWT } from "jose";
 import { passwordFingerprint } from "@/lib/auth/session";
 import { deriveKey } from "@/lib/keys";
 import { loadSettings } from "@/lib/settings-data";
+import { isPrivateHost } from "@/lib/private-host";
 
 // Sign-in for the Claude connector (#221, src/app/api/mcp): a small OAuth 2.1
 // authorization server, as Claude's custom connectors expect it, with
@@ -23,8 +24,8 @@ const HOSTED_CALLBACKS = new Set(["https://claude.ai/api/mcp/auth_callback", "ht
 /** What a token lets Claude do; there's only one thing. */
 export const SCOPE = "dossier";
 
-export const ACCESS_TOKEN_SECONDS = 60 * 60;
-export const REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60;
+const ACCESS_TOKEN_SECONDS = 60 * 60;
+const REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60;
 const CODE_SECONDS = 5 * 60;
 
 const AUDIENCE = { client: "dossier-connector-client", code: "dossier-connector-code", access: "dossier-mcp", refresh: "dossier-connector-refresh" } as const;
@@ -37,11 +38,13 @@ export async function connectorSince(): Promise<string | null> {
 }
 
 /**
- * Whether Claude may be sent back to `uri`: Claude's own callback, or a
- * loopback address on any port (Claude's command-line app signs in through one).
+ * Whether an app may be sent back to `uri` after sign-in: Claude's own
+ * callback, a loopback address on any port (Claude's command-line app signs
+ * in through one), or another app's address added in Settings → MCP
+ * connector, exactly as added (#281).
  */
-export function allowedRedirect(uri: string): boolean {
-  if (HOSTED_CALLBACKS.has(uri)) return true;
+export function allowedRedirect(uri: string, added: readonly string[] = []): boolean {
+  if (HOSTED_CALLBACKS.has(uri) || added.includes(uri)) return true;
   try {
     const url = new URL(uri);
     return url.protocol === "http:" && isLoopback(url) && url.pathname === "/callback";
@@ -51,6 +54,29 @@ export function allowedRedirect(uri: string): boolean {
 }
 
 const isLoopback = (url: URL) => url.hostname === "localhost" || url.hostname === "127.0.0.1";
+
+/** Whether `redirectUri` is one of Claude's, which then needs no other name. */
+export function isClaudeRedirect(redirectUri: string): boolean {
+  return allowedRedirect(redirectUri);
+}
+
+/** Other apps' callback addresses, added in Settings → MCP connector (#281). */
+export async function addedRedirects(): Promise<string[]> {
+  return (await loadSettings()).connectorRedirects;
+}
+
+/**
+ * Why `uri` can't be another app's callback, or null (#281): https, or http
+ * only on this computer or a private network, without a fragment or a
+ * user name in it.
+ */
+export function redirectProblem(uri: string): string | null {
+  const url = URL.canParse(uri) ? new URL(uri) : null;
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return "That isn't a web address. Copy it from the app, starting with https://.";
+  if (url.hash || url.username || url.password) return "A callback address can't have a # part or a user name in it.";
+  if (url.protocol === "http:" && !isPrivateHost(url.hostname)) return "Use an https:// address, or http:// only for an app on this computer or your own network.";
+  return null;
+}
 
 /** The same redirect, ignoring a loopback address's port, which changes each time. */
 function sameRedirect(registered: string, given: string): boolean {
@@ -122,7 +148,7 @@ export class OAuthError extends Error {
 /** The one-time code handed back once the user allows Claude in, valid for five minutes. */
 export async function issueCode(grant: { clientId: string; redirectUri: string; codeChallenge: string; resource: string }): Promise<string> {
   const current = await stamp();
-  if (!current) throw new OAuthError("invalid_request", "The Claude connector is off.");
+  if (!current) throw new OAuthError("invalid_request", "The MCP connector is off.");
   return sign("code", { cid: grant.clientId, uri: grant.redirectUri, chl: grant.codeChallenge, res: grant.resource, ...current }, CODE_SECONDS);
 }
 

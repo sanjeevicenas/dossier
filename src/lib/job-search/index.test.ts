@@ -33,6 +33,31 @@ describe("searchPostings", () => {
     expect(requests).toHaveLength(3);
   });
 
+  it("leaves out postings clearly for another level, whatever the source could filter (public issue 59)", async () => {
+    stubFetch(() => json(jsearchV2Page));
+    // The fixture: a Senior Product Designer, and a UX Researcher whose posting doesn't say.
+    const junior = await searchPostings("JSEARCH", ninja, { ...query, experience: "junior" });
+    expect(junior.postings.map((posting) => posting.title)).toEqual(["UX Researcher"]);
+    const senior = await searchPostings("JSEARCH", ninja, { ...query, experience: "senior" });
+    expect(senior.postings.map((posting) => posting.title)).toEqual(["Senior Product Designer, Payments", "UX Researcher"]);
+    expect((await searchPostings("JSEARCH", ninja, query)).postings).toHaveLength(2);
+  });
+
+  it("leaves out postings that pay under what the search asks for, so they never reach Positions (E37-4)", async () => {
+    stubFetch(() => json(jsearchV2Page));
+    const all = await searchPostings("JSEARCH", ninja, query);
+    const paid = all.postings.filter((posting) => posting.pay);
+    expect(paid.length).toBeGreaterThan(0);
+    const [{ pay }] = paid;
+    // Just over what the first one pays at its lower end: it goes, the ones that don't say stay.
+    const over = await searchPostings("JSEARCH", ninja, { ...query, payMin: pay!.min! + 1 });
+    expect(over.postings.map((posting) => posting.externalId)).toEqual(all.postings.filter((posting) => posting !== paid[0] && (!posting.pay || posting.pay.min! > pay!.min!)).map((posting) => posting.externalId));
+    expect(over.postings.some((posting) => !posting.pay)).toBe(true);
+    // At its lower end, it stays; and only postings that say a salary, when asked.
+    expect((await searchPostings("JSEARCH", ninja, { ...query, payMin: pay!.min! })).postings).toHaveLength(all.postings.length);
+    expect((await searchPostings("JSEARCH", ninja, { ...query, payMin: pay!.min!, payNeedsSalary: true })).postings.every((posting) => posting.pay)).toBe(true);
+  });
+
   it("doesn't keep failures", async () => {
     let status = 503;
     const requests = stubFetch(() => json(jsearchV2LastPage, { status }));

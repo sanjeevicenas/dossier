@@ -26,12 +26,18 @@ const base = {
 };
 
 describe("tailoringSummary (E7-6)", () => {
+  it("says a custom section was kept word for word (#298)", () => {
+    const summary = tailoringSummary({ ...base, resume: [...base.resume, { id: "custom-line:i1", label: "Best Paper", text: "Best Paper" }] });
+    expect(summary.list).toContain("Kept your own sections word for word");
+  });
+
   it("says what changed, worked out from the documents and the profile", () => {
     const summary = tailoringSummary(base);
     expect(summary.intro).toBe("Here's what I tailored for Ledgerly:");
     expect(summary.list).toEqual([
       "Rewrote your summary for the Senior Product Designer role",
       "Reworded your Northwind Logistics and Fieldnote roles for this job",
+      "Kept your certification word for word",
       "Kept your publication word for word",
       "Ordered your skills by what Ledgerly asks for",
       "Left out references, since the posting doesn't ask for them",
@@ -60,6 +66,22 @@ describe("tailoringSummary (E7-6)", () => {
     expect(untouched.list).toEqual(["Left out references, since the posting doesn't ask for them"]);
   });
 
+  it("reads skills in groups by their names, and claims no reordering for the profile's own order (#280)", () => {
+    const grouped = { ...profile, skills: profile.skills.map((skill) => ({ ...skill, group: skill.name === "Figma" ? "Tools" : "" })) };
+    const { list } = tailoringSummary({
+      ...base,
+      profile: grouped,
+      match: { items: [] },
+      resume: [
+        { id: "summary", label: "Summary", text: profile.basics.summary },
+        ...profile.experience.map((entry) => ({ id: `experience:${entry.id}`, label: "", text: entry.bullets })),
+        { id: "skills", label: "Skills", text: "Interaction design · Design systems · Prototyping · User research · HTML & CSS · Workshop facilitation\nTools: Figma" },
+      ],
+      letter: [],
+    });
+    expect(list).toEqual(["Left out references, since the posting doesn't ask for them"]);
+  });
+
   it("mentions skills left out, the note, and details to check", () => {
     const summary = tailoringSummary({
       ...base,
@@ -75,6 +97,22 @@ describe("tailoringSummary (E7-6)", () => {
     expect(summary.list).toContain("Took your note into account: “Lean on research.”");
     expect(summary.list).toContain("Marked 2 details to check (not in your profile or the posting)");
     expect(summary.foot).toBe("Double-check the marked details before you send anything.");
+  });
+
+  it("says how many parts tailoring left out as less relevant, even when it stays short (E36-13)", () => {
+    const cut = (id: string) => ({ kind: "unit" as const, unit: { id, label: "A part", text: "Text" }, index: 3, lessRelevant: true as const });
+    const line = (leftOut: Parameters<typeof tailoringSummary>[0]["leftOut"]) => tailoringSummary({ ...base, leftOut }).list.find((entry) => entry.startsWith("Left out one") || /^Left out \d/.test(entry));
+    expect(line([])).toBeUndefined();
+    expect(line([cut("project:p2")])).toBe("Left out one project that fits this job less. “Put back”, above the resume, brings it back");
+    expect(line([cut("project:p2"), cut("project:p3"), cut("custom-entry:t1")])).toBe(
+      "Left out 2 projects and one item of your own sections that fit this job less. “Put back”, above the resume, brings any of them back",
+    );
+    expect(line([cut("custom-line:a1"), cut("custom-line:a2")])).toBe("Left out 2 items of your own sections that fit this job less. “Put back”, above the resume, brings any of them back");
+    // What was left out by hand, or to fit a page limit long ago, isn't tailoring's choice.
+    expect(line([{ kind: "unit", unit: { id: "project:p2", label: "A part", text: "Text" }, index: 3, byHand: true }, { kind: "bullets", unitId: "experience:e1", label: "A role", lines: ["A line"] }])).toBeUndefined();
+    // Parts missing from the resume are said with "Show what changed" off too.
+    const short = tailoringSummary({ ...base, showChanges: false, leftOut: [cut("project:p2")] });
+    expect(short.list).toEqual(["Left out one project that fits this job less. “Put back”, above the resume, brings it back"]);
   });
 
   it("stays short when “Show what changed” is off, and says when strict mode is off", () => {

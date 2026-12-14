@@ -4,27 +4,61 @@ import OpenAI from "openai";
 import { zodResponseFormat } from "openai/helpers/zod";
 import type { ReasoningEffort } from "openai/resources/shared";
 
-import { BaseProvider, withJsonSchema, type ChatAnswer, type ChatCall } from "../provider";
+import type { UsageSink } from "@/lib/usage";
+
+import { AiError, TOO_LONG } from "../errors";
+import { BaseProvider, SCHEMA_REFUSED, withJsonSchema, type ChatAnswer, type ChatCall } from "../provider";
+import type { Thinking } from "../provider-options";
 import { keyGuardedFetch } from "./guarded-fetch";
+import { timedFetch } from "./timed-fetch";
+import { apiAddress, ignoresSchemas, serverAt, type Server } from "./servers";
 
 /** How to ask for JSON, strongest first (E6-4). */
 const JSON_MODES = ["schema", "object", "prompt"] as const;
 type JsonMode = (typeof JSON_MODES)[number];
 
-type Quirks = { noTemperature: boolean; maxCompletionTokens: boolean; noEffort: boolean; json: JsonMode };
+/** Room for thinking on top of the answer's, as for Anthropic's API; the thinking counts towards `max_tokens`. */
+const THINKING_TOKENS = 12_000;
+
+type Quirks = {
+  noTemperature: boolean;
+  maxCompletionTokens: boolean;
+  noEffort: boolean;
+  /** With Thinking: Off (E37-7), an instruction not to think that this server refused, and so no longer gets. */
+  noTemplateKwargs: boolean;
+  noThinkingParam: boolean;
+  thinks: boolean;
+  json: JsonMode;
+};
+
+/** Every instruction not to think, taken as refused: what a call falls back to when a server refuses in words we don't know. */
+const NO_INSTRUCTIONS = { noEffort: true, noTemplateKwargs: true, noThinkingParam: true } as const;
 
 // What each server and model turned out to accept, so it's only learnt once:
 // newer OpenAI models refuse `temperature` and `max_tokens`, many compatible
-// servers only know `max_tokens`, not all of them do JSON schemas, and not
-// every model takes a reasoning effort.
+// servers only know `max_tokens`, not all of them do JSON schemas, not every
+// model takes a reasoning effort, and some think until the answer has no room.
 const quirks = new Map<string, Quirks>();
+
+// Schemas refused as too complex, by server, model and schema name: large
+// ones, such as a whole profile, go in the prompt instead while smaller ones
+// keep structured output, as with Anthropic's API (#230).
+const promptSchemas = new Set<string>();
+
+// A way of asking for JSON refused. OpenRouter answers 404 "No endpoints found
+// that support the provided parameters" when none of a model's hosts takes it.
+const JSON_REFUSED = /response_format|json_schema|json_object|structured|invalid schema|support the provided parameters/i;
+
+// An answer that didn't fit. OpenAI's newer models, such as gpt-6-luna,
+// refuse it with a 400 instead of sending it cut off (public PR 51).
+const NO_ROOM = /could not finish the message because max_tokens/i;
 
 /**
  * The answer's text. Some servers, Mistral's among them, send a model that
  * thinks as a list of chunks: the text ones are the answer, the thinking
  * isn't.
  */
-export function answerText(content: unknown): string {
+function answerText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
@@ -32,14 +66,25 @@ export function answerText(content: unknown): string {
     .join("");
 }
 
+/** Whether the model thought before answering, in any of the ways servers report it. */
+function hasReasoning(completion: OpenAI.Chat.Completions.ChatCompletion): boolean {
+  if ((completion.usage?.completion_tokens_details?.reasoning_tokens ?? 0) > 0) return true;
+  const message = completion.choices[0]?.message as unknown as Record<string, unknown> | undefined;
+  if (!message) return false;
+  if (typeof message.reasoning_content === "string" && message.reasoning_content.length > 0) return true;
+  if (typeof message.reasoning === "string" && message.reasoning.length > 0) return true;
+  return Array.isArray(message.content) && message.content.some((chunk: { type?: unknown }) => chunk?.type === "thinking" || chunk?.type === "reasoning");
+}
+
 /**
- * DeepSeek's API, by the server's host rather than the model's name (#189):
- * its models think before they answer unless told not to, and the thinking
- * counts towards `max_tokens`, so longer answers ran out of room.
+ * What the server said in refusing a call. A gateway's own message can be a
+ * bare "Provider returned error", with the model host's words in
+ * `metadata.raw`, as OpenRouter's is.
  */
-export function isDeepSeek(baseURL: string): boolean {
-  const host = URL.canParse(baseURL) ? new URL(baseURL).hostname : "";
-  return host === "deepseek.com" || host.endsWith(".deepseek.com");
+function refusal(error: InstanceType<typeof OpenAI.APIError>): string {
+  const raw = (error.error as { metadata?: { raw?: unknown } } | undefined)?.metadata?.raw;
+  if (raw === undefined || raw === null) return error.message;
+  return `${error.message} ${typeof raw === "string" ? raw : JSON.stringify(raw)}`;
 }
 
 /**
@@ -56,53 +101,128 @@ export function isGemini(baseURL: string, model?: string): boolean {
 /** Any server that speaks the OpenAI chat completions API, including llama.cpp's server. */
 export class OpenAICompatibleProvider extends BaseProvider {
   protected readonly client: OpenAI;
-  private readonly noThinking: boolean;
+  private readonly baseURL: string;
+  /** What's different about this server, if it's a known one (servers.ts). */
+  private readonly server: Server | undefined;
 
   constructor(
     readonly kind: "OPENAI" | "LOCAL" | "MISTRAL" | "LMSTUDIO",
-    private readonly baseURL: string,
+    baseURL: string,
     apiKey: string | null,
     model: string | null,
     timeoutMs: number,
+    onUsage?: UsageSink,
+    /**
+     * Thinking: Off (E37-7, public issue 181) tells the server not to think, in each form a server may understand:
+     * OpenAI's `reasoning_effort`, the chat template's `enable_thinking` (vLLM, SGLang, llama.cpp) and `thinking`
+     * as Anthropic-style servers take it. One a server refuses is dropped, as other parameters are.
+     */
+    private readonly thinking: Thinking = "auto",
   ) {
-    super(model, timeoutMs);
-    // Local servers often need no key, but the SDK insists on one.
+    super(model, timeoutMs, onUsage);
+    this.baseURL = apiAddress(baseURL);
+    this.server = serverAt(this.baseURL);
+    // Local servers often need no key, but the SDK insists on one. It isn't
+    // sent, as some servers refuse a made-up one even for a public model list.
     this.client = new OpenAI({
-      baseURL,
+      baseURL: this.baseURL,
       apiKey: apiKey || "not-needed",
       timeout: timeoutMs,
       maxRetries: 1,
+      defaultHeaders: { ...(apiKey ? {} : { Authorization: null }), ...this.server?.headers?.() },
       // With a key attached, no redirects to other hosts (E11-5).
-      ...(apiKey ? { fetch: keyGuardedFetch() } : {}),
+      fetch: apiKey ? keyGuardedFetch(timedFetch(timeoutMs)) : timedFetch(timeoutMs),
     });
-    this.noThinking = isDeepSeek(baseURL);
   }
 
   protected async chat(call: ChatCall): Promise<ChatAnswer> {
     const key = `${this.baseURL} ${call.model}`;
-    let known: Quirks = quirks.get(key) ?? { noTemperature: false, maxCompletionTokens: false, noEffort: false, json: "schema" };
-    // A 400 or 422 naming a parameter this model doesn't take: adapt and
-    // remember, once per parameter.
+    const schemaKey = call.json ? `${key} ${call.json.name}` : "";
+    let known: Quirks = quirks.get(key) ?? {
+      noTemperature: false,
+      maxCompletionTokens: false,
+      noEffort: false,
+      noTemplateKwargs: false,
+      noThinkingParam: false,
+      thinks: false,
+      // A server that ignores a schema silently never says so: start where the model can see it.
+      json: ignoresSchemas(this.baseURL, call.model) ? "prompt" : "schema",
+    };
+    // Another way of asking for JSON, tried for this call only (see below).
+    let guessed: JsonMode | undefined;
+    // With Thinking: Off, a refusal in words we don't know may be about an instruction not to think: once without
+    // any of them, for this call. When that works, this server takes none, and it's remembered.
+    const off = this.thinking === "off";
+    let plain = false;
+    // A 400 or 422 naming a parameter this model doesn't take, or a gateway's
+    // 404 for one: adapt and remember, once per parameter.
     for (;;) {
+      const json: JsonMode = promptSchemas.has(schemaKey) ? "prompt" : (guessed ?? known.json);
       try {
-        return await this.send(call, known);
+        const answer = await this.send(call, { ...known, json, ...(plain ? NO_INSTRUCTIONS : {}) });
+        if (plain) {
+          plain = false;
+          known = { ...known, ...NO_INSTRUCTIONS };
+          quirks.set(key, known);
+        }
+        // The thinking used up the room for the answer: ask again with room
+        // for both, and leave it from now on.
+        if (!answer.cutOff || !answer.thought || known.thinks || this.thinkingRoom() === 0) return answer;
+        known = { ...known, thinks: true };
+        quirks.set(key, known);
       } catch (error) {
-        const message = error instanceof OpenAI.BadRequestError || error instanceof OpenAI.UnprocessableEntityError ? error.message : "";
-        const jsonRefused = call.json !== undefined && /response_format|json_schema|json_object|structured/i.test(message);
+        const status = error instanceof OpenAI.APIError ? error.status : undefined;
+        const message = error instanceof OpenAI.APIError && (status === 400 || status === 404 || status === 422) ? refusal(error) : "";
+        if (call.json && SCHEMA_REFUSED.test(message) && !promptSchemas.has(schemaKey)) {
+          promptSchemas.add(schemaKey);
+          continue;
+        }
+        // As with an answer cut off: room for thinking, once, and from then on.
+        if (NO_ROOM.test(message)) {
+          if (known.thinks || this.thinkingRoom() === 0) throw AiError.of("cut-off");
+          known = { ...known, thinks: true };
+          quirks.set(key, known);
+          continue;
+        }
+        const jsonRefused = call.json !== undefined && JSON_REFUSED.test(message);
         const adapted: Quirks = {
           noTemperature: known.noTemperature || (call.temperature !== undefined && /temperature/i.test(message)),
           maxCompletionTokens: known.maxCompletionTokens || /max_tokens/.test(message),
-          noEffort: known.noEffort || (this.reasoningEffort(call) !== undefined && (/reasoning_effort/i.test(message) || /invalid argument/i.test(message))),
-          json: jsonRefused ? (JSON_MODES[JSON_MODES.indexOf(known.json) + 1] ?? known.json) : known.json,
+          noEffort: known.noEffort || (this.effortFor(call) !== undefined && /reasoning_effort/i.test(message)),
+          noTemplateKwargs: known.noTemplateKwargs || (off && /chat_template_kwargs|enable_thinking/i.test(message)),
+          // "thinking" alone: the parameter, when the message isn't about one of the other two.
+          noThinkingParam: known.noThinkingParam || (off && /\bthinking\b/i.test(message) && !/reasoning_effort|chat_template_kwargs|enable_thinking/i.test(message)),
+          thinks: known.thinks,
+          json: jsonRefused ? (JSON_MODES[JSON_MODES.indexOf(json) + 1] ?? known.json) : known.json,
         };
         if (
           adapted.noTemperature === known.noTemperature &&
           adapted.maxCompletionTokens === known.maxCompletionTokens &&
           adapted.noEffort === known.noEffort &&
+          adapted.noTemplateKwargs === known.noTemplateKwargs &&
+          adapted.noThinkingParam === known.noThinkingParam &&
           adapted.json === known.json
         ) {
+          // Thinking: Off, and a refusal that names nothing we know, while an instruction not to think is still sent.
+          const instructed = !known.noEffort || !known.noTemplateKwargs || !known.noThinkingParam;
+          if (off && !plain && instructed && (status === 400 || status === 422) && !TOO_LONG.test(message)) {
+            plain = true;
+            continue;
+          }
+          // Any other 400 or 422 to a call that asked for JSON may still be
+          // about that, in words we don't know, or about the model's answer
+          // to it: Groq checks the JSON itself and answers 400
+          // json_validate_failed when the model gets it wrong (public issue
+          // 128). Ask the next simpler way, but only for this call, since
+          // the same error can come from something else.
+          if (call.json && (status === 400 || status === 422) && json !== "prompt" && !TOO_LONG.test(message)) {
+            guessed = JSON_MODES[JSON_MODES.indexOf(json) + 1];
+            continue;
+          }
           throw error;
         }
+        // A refusal we know overrides a guess.
+        if (adapted.json !== known.json) guessed = undefined;
         known = adapted;
         quirks.set(key, known);
       }
@@ -112,15 +232,31 @@ export class OpenAICompatibleProvider extends BaseProvider {
   /** The `reasoning_effort` to send for `call`, if any; none by default, as servers differ in what they take. */
   protected reasoningEffort(call: ChatCall): ReasoningEffort | undefined {
     if (call.effort === "low") return "none";
+    if (this.thinking === "off") return undefined;
     if (isGemini(this.baseURL, call.model)) {
       return (call.effort as ReasoningEffort) ?? "low";
     }
     return undefined;
   }
 
-  private async send(call: ChatCall, { noTemperature, maxCompletionTokens, noEffort, json }: Quirks): Promise<ChatAnswer> {
-    const effort = noEffort ? undefined : this.reasoningEffort(call);
-    const maxTokens = isGemini(this.baseURL, call.model) ? Math.max(call.maxTokens, 32768) : call.maxTokens;
+  /** The effort a call is sent with: the provider's own, or "none" with Thinking: Off. */
+  private effortFor(call: ChatCall): ReasoningEffort | "none" | undefined {
+    return this.reasoningEffort(call) ?? (this.thinking === "off" ? "none" : undefined);
+  }
+
+  /** Tokens added once a model's thinking left its answer no room; none for a provider that makes room itself. */
+  protected thinkingRoom(): number {
+    return THINKING_TOKENS;
+  }
+
+  private async send(
+    call: ChatCall,
+    { noTemperature, maxCompletionTokens, noEffort, noTemplateKwargs, noThinkingParam, thinks, json }: Quirks,
+  ): Promise<ChatAnswer> {
+    const effort = noEffort ? undefined : this.effortFor(call);
+    const off = this.thinking === "off";
+    const baseTokens = isGemini(this.baseURL, call.model) ? Math.max(call.maxTokens, 32768) : call.maxTokens;
+    const maxTokens = baseTokens + (thinks ? this.thinkingRoom() : 0);
     // Without schema support, the schema goes into the instructions instead.
     const system = call.json && json !== "schema" ? withJsonSchema(call.system, call.json.schema) : call.system;
     const responseFormat = !call.json
@@ -136,21 +272,26 @@ export class OpenAICompatibleProvider extends BaseProvider {
         messages: [{ role: "system", content: system }, ...call.messages],
         ...(noTemperature || call.temperature === undefined ? {} : { temperature: call.temperature }),
         ...(maxCompletionTokens ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
-        ...(effort ? { reasoning_effort: effort } : {}),
-        ...(this.noThinking ? { thinking: { type: "disabled" } } : {}),
+        ...(effort ? { reasoning_effort: effort as ReasoningEffort } : {}),
+        // Thinking: Off, as servers that go by the chat template or by Anthropic's parameter take it.
+        ...(off && !noTemplateKwargs ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+        ...(off && !noThinkingParam ? { thinking: { type: "disabled" } } : {}),
+        ...this.server?.chat,
         ...responseFormat,
       },
       { signal: call.signal },
     );
+    // Thinking is in the completion tokens. Not every server sends a usage.
+    call.used({ input: completion.usage?.prompt_tokens ?? null, output: completion.usage?.completion_tokens ?? null });
     const choice = completion.choices[0];
     // Mistral says `model_length` when the context ran out instead.
     const finish: string | undefined = choice?.finish_reason;
-    return { text: answerText(choice?.message?.content), cutOff: finish === "length" || finish === "model_length" };
+    return { text: answerText(choice?.message?.content), cutOff: finish === "length" || finish === "model_length", thought: hasReasoning(completion) };
   }
 
   protected async fetchModels(signal: AbortSignal): Promise<string[]> {
     const ids: string[] = [];
     for await (const model of this.client.models.list({ signal })) ids.push(model.id);
-    return ids.sort();
+    return ids.sort((a, b) => a.localeCompare(b));
   }
 }

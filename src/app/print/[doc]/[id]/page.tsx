@@ -3,11 +3,18 @@ import { notFound } from "next/navigation";
 
 import { PrintToolbar } from "@/components/documents/print-toolbar";
 import { TailoredLetter, TailoredResume } from "@/components/documents/tailored-documents";
+import { DocumentKind } from "@/generated/prisma/enums";
 import { loadDocuments } from "@/lib/application-documents";
 import { verifyPrintAccess } from "@/lib/pdf/print-access";
-import { printCss } from "@/lib/themes";
+import { printMetadata } from "@/lib/pdf/print-title";
+import { followsLayout, printCss } from "@/lib/themes";
 
-export const metadata: Metadata = { title: "Tailored document", robots: { index: false } };
+export async function generateMetadata({ params }: PageProps<"/print/[doc]/[id]">): Promise<Metadata> {
+  const { doc, id } = await params;
+  if (doc !== "resume" && doc !== "letter") notFound();
+  await verifyPrintAccess(`/print/${doc}/${id}`);
+  return printMetadata(doc === "resume" ? DocumentKind.RESUME : DocumentKind.COVER_LETTER);
+}
 
 /**
  * An application's tailored resume (/print/resume/{id}) or cover letter
@@ -17,7 +24,7 @@ export default async function PrintTailoredDocumentPage({ params }: PageProps<"/
   const { doc, id } = await params;
   if (doc !== "resume" && doc !== "letter") notFound();
   await verifyPrintAccess(`/print/${doc}/${id}`);
-  const { application, profile, settings, resume, letter, includeReferences, letterDate } = await loadDocuments(id);
+  const { application, profile, settings, resume, letter, includeReferences, entrySkills, sections, letterDate } = await loadDocuments(id);
   const document = doc === "resume" ? resume : letter;
   if (!document) notFound();
 
@@ -34,10 +41,12 @@ export default async function PrintTailoredDocumentPage({ params }: PageProps<"/
           resume={document}
           profile={profile}
           paper={settings.paper}
-          followThemeLayout={application.followThemeLayout}
+          followThemeLayout={followsLayout(application.followThemeLayout, document.theme)}
           showPhoto={application.showPhoto}
           language={application.language}
           includeReferences={includeReferences}
+          entrySkills={entrySkills}
+          sections={sections}
         />
       ) : (
         <TailoredLetter

@@ -1,7 +1,10 @@
 import "server-only";
 
+import type { UsageSink } from "@/lib/usage";
+
 import { toAiError } from "../errors";
 import type { AIProvider, CompletionRequest, JsonCompletionRequest } from "../provider";
+import type { Thinking } from "../provider-options";
 
 import { OllamaProvider } from "./ollama";
 import { OpenAICompatibleProvider } from "./openai-compatible";
@@ -26,6 +29,9 @@ export class LocalProvider implements AIProvider {
     host: string,
     readonly model: string | null,
     private readonly timeoutMs: number,
+    private readonly onUsage?: UsageSink,
+    /** "Thinking" (E37-7), for a server that speaks the OpenAI API; Ollama is always asked not to think first. */
+    private readonly thinking: Thinking = "auto",
   ) {
     this.host = host.replace(/\/+$/, "").replace(/\/v1$/, "");
   }
@@ -44,14 +50,15 @@ export class LocalProvider implements AIProvider {
       flavours.set(this.host, flavour);
     }
     return flavour === "ollama"
-      ? new OllamaProvider(this.host, this.model, this.timeoutMs)
-      : new OpenAICompatibleProvider("LOCAL", `${this.host}/v1`, null, this.model, this.timeoutMs);
+      ? new OllamaProvider(this.host, this.model, this.timeoutMs, this.onUsage)
+      : new OpenAICompatibleProvider("LOCAL", `${this.host}/v1`, null, this.model, this.timeoutMs, this.onUsage, this.thinking);
   }
 
   complete(request: CompletionRequest): Promise<string>;
   complete<T>(request: JsonCompletionRequest<T>): Promise<T>;
   async complete<T>(request: CompletionRequest | JsonCompletionRequest<T>): Promise<string | T> {
     const provider = await this.delegate(request.signal);
+    // The same call either way: the check tells TypeScript which overload it is.
     return "schema" in request ? provider.complete(request) : provider.complete(request);
   }
 

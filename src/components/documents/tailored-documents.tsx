@@ -1,10 +1,12 @@
 import type { DateFormat, PaperSize, Tone } from "@/generated/prisma/enums";
 import type { DocumentData } from "@/lib/application-documents";
 import type { ProfileData } from "@/lib/profile";
+import type { SectionLayout } from "@/lib/resume-sections";
+import { leftOutOf } from "@/lib/letter-frame";
 import { withoutSidebar } from "@/lib/themes";
 
 import { CoverLetterDocument } from "./cover-letter-document";
-import type { UnitRenderer } from "./document-page";
+import type { PartRenderer, SectionRenderer, UnitRenderer } from "./document-page";
 import { ResumeDocument } from "./resume-document";
 
 // An application's tailored documents, drawn the same way on its page and
@@ -18,7 +20,11 @@ export function TailoredResume({
   showPhoto,
   language,
   includeReferences,
+  entrySkills,
+  sections,
   renderUnit,
+  renderPart,
+  renderSection,
 }: {
   resume: DocumentData;
   profile: ProfileData;
@@ -29,7 +35,15 @@ export function TailoredResume({
   showPhoto: boolean | null;
   language: string;
   includeReferences: boolean;
+  /** Settings → "Show each entry's skills" (E36-3), unless its sections say otherwise. */
+  entrySkills: boolean;
+  /** Its sections' order and which are off (#297). */
+  sections: SectionLayout;
   renderUnit?: UnitRenderer;
+  /** The header and a sidebar's Contact block, which the page makes editable (E36-5). */
+  renderPart?: PartRenderer;
+  /** Each section, which the page gives an "Add" (E36-7). */
+  renderSection?: SectionRenderer;
 }) {
   return (
     <ResumeDocument
@@ -41,7 +55,11 @@ export function TailoredResume({
       showPhoto={showPhoto}
       language={language}
       includeReferences={includeReferences}
+      entrySkills={entrySkills}
+      sections={sections}
       renderUnit={renderUnit}
+      renderPart={renderPart}
+      renderSection={renderSection}
     />
   );
 }
@@ -82,6 +100,7 @@ export function TailoredLetter({
       dateFormat={dateFormat}
       language={language}
       renderUnit={renderUnit}
+      leftOut={leftOutOf(letter.trimmed)}
     />
   );
 }
